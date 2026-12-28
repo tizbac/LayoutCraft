@@ -11998,6 +11998,9 @@ fn main() {
                         let name = address.rsplit('/').next().unwrap_or("drawing.vsdx").to_string();
                         app.load_bytes(&cc.egui_ctx, Path::new(&name), bytes);
                     }
+                    // linchange's Files may frame this page (`?host=parent`): the document then
+                    // arrives over the Craft host bridge instead of `?open=` (host.rs).
+                    host::connect_host(&cc.egui_ctx);
                     Ok(Box::new(app))
                 }),
             )
@@ -17188,6 +17191,28 @@ impl LayoutCraftApp {
         if self.master_view_blocks() {
             return;
         }
+        // hosted by linchange: the package goes back over the host bridge, which stores it in
+        // Files with its conflict-safe write; a drawing without a package of its own to write
+        // over still goes through Save as below, which gives the host a new file
+        #[cfg(target_arch = "wasm32")]
+        if host::hosted() {
+            if let Some(path) = self.loaded_path.clone().filter(|path| saves_in_place(path)) {
+                let name = path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+                if let Some(bytes) = self.engine.export().map(|bytes| bytes.to_vec()) {
+                    match host::host_save(&name, &bytes, false) {
+                        Ok(()) => {
+                            self.baseline = self.engine.document.clone();
+                            self.dirty = false;
+                            self.status = i18n::trf("app.saved", &[("path", &name)]);
+                        }
+                        Err(error) => {
+                            self.status = i18n::trf("app.could_not_save", &[("path", &name), ("error", &error.to_string())]);
+                        }
+                    }
+                }
+                return;
+            }
+        }
         let Some(path) = self.loaded_path.clone().filter(|path| saves_in_place(path)) else {
             self.save_as_dialog();
             return;
@@ -17560,7 +17585,15 @@ impl LayoutCraftApp {
         };
         // What is written is a .vsdx package: never under an old format's name, which could be the file that was opened.
         let path = vsdx_name(&path);
-        match host::write_file(&path, &bytes) {
+        // hosted by linchange: Save as hands the package to the host as a new file instead of
+        // downloading it
+        let written = if host::hosted() {
+            let name = path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+            host::host_save(&name, &bytes, true)
+        } else {
+            host::write_file(&path, &bytes)
+        };
+        match written {
             Ok(()) => {
                 self.loaded_path = Some(path.clone());
                 self.path_input = path.display().to_string();
@@ -22407,6 +22440,12 @@ impl eframe::App for LayoutCraftApp {
         for read in host::finished_reads() {
             self.take_read(&ctx, read);
         }
+        // the linchange host's document arrives the same way, and the host is told when the
+        // shown drawing gains or loses unsaved changes
+        for read in host::host_open_reads() {
+            self.take_read(&ctx, read);
+        }
+        host::host_dirty(self.dirty || self.any_tab_dirty());
 
         if self.file_page_open() {
             let chosen = self.file_page(ui);

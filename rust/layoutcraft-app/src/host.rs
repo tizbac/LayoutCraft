@@ -195,6 +195,195 @@ pub(crate) fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
 }
 
+// --- the linchange Craft host bridge -------------------------------------------------------
+//
+// When linchange's Files embeds this page (`?host=parent`), the download-only file flow of the
+// browser host gives way to the host's own: the document to open arrives as a `layoutcraft:open`
+// message and a saved drawing goes back as `layoutcraft:save`, so Files stores it with its
+// conflict-safe write. The bridge only connects between two windows of the same origin; on its
+// own the page keeps the chooser-and-download flow of docs/71. Exports, model JSON, CSV lists and
+// stencils stay downloads: only the drawing's own package travels over the bridge.
+
+/// Whether the page's address asks for the linchange host bridge (`?host=parent`).
+pub(crate) fn wants_host(search: &str) -> bool {
+    search.trim_start_matches('?').split('&').any(|pair| pair == "host=parent")
+}
+
+/// The file name of a host-sent document: a name, never a path (the host sends drive file names).
+fn safe_file_name(name: &str) -> String {
+    let name = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
+    if name.is_empty() {
+        "drawing.vsdx".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    /// The parent window that hosts this page, with its origin, once [`connect_host`] accepted it.
+    static HOST: std::cell::RefCell<Option<(web_sys::Window, String)>> = const { std::cell::RefCell::new(None) };
+    /// The drawings the host has sent since the last [`host_open_reads`].
+    static HOST_OPEN: std::cell::RefCell<Vec<Read>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The last dirty state told to the host, so an unchanged state is not sent again.
+    static HOST_DIRTY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Connect the Craft host bridge when linchange's Files frames this page: remember the parent,
+/// queue the document it sends and announce readiness. Does nothing when the page runs on its own
+/// or is framed by another origin (the message's origin and source are checked on every message).
+pub(crate) fn connect_host(ctx: &eframe::egui::Context) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast as _;
+        use wasm_bindgen::JsValue;
+        let Some(window) = web_sys::window() else { return };
+        let Ok(search) = window.location().search() else { return };
+        if !wants_host(&search) {
+            return;
+        }
+        let Some(parent) = window.parent().ok().flatten() else { return };
+        if js_sys::Object::is(&parent, &window) {
+            return;
+        }
+        let Ok(origin) = window.location().origin() else { return };
+        if origin == "null" || parent.location().origin().ok().as_deref() != Some(origin.as_str()) {
+            return;
+        }
+        let parent_listener = parent.clone();
+        let origin_listener = origin.clone();
+        let ctx = ctx.clone();
+        let on_message = wasm_bindgen::closure::Closure::<dyn Fn(web_sys::MessageEvent)>::new(move |event: web_sys::MessageEvent| {
+            if event.origin() != origin_listener {
+                return;
+            }
+            if !event.source().is_some_and(|source| js_sys::Object::is(&source, &parent_listener)) {
+                return;
+            }
+            let data = event.data();
+            let kind = js_sys::Reflect::get(&data, &JsValue::from_str("type"))
+                .ok()
+                .and_then(|value| value.as_string())
+                .unwrap_or_default();
+            if kind != "layoutcraft:open" {
+                return;
+            }
+            let name = js_sys::Reflect::get(&data, &JsValue::from_str("name"))
+                .ok()
+                .and_then(|value| value.as_string())
+                .unwrap_or_else(|| "drawing.vsdx".to_string());
+            let bytes = js_sys::Reflect::get(&data, &JsValue::from_str("bytes"))
+                .ok()
+                // the host sends the document as a transferable ArrayBuffer; Uint8Array::new
+                // takes an ArrayBuffer or a typed array, and neither may be something else
+                .filter(|value| value.dyn_ref::<js_sys::ArrayBuffer>().is_some() || value.dyn_ref::<js_sys::Uint8Array>().is_some())
+                .map(|value| js_sys::Uint8Array::new(&value).to_vec());
+            if let Some(bytes) = bytes {
+                HOST_OPEN.with(|open| {
+                    open.borrow_mut().push(Read { kind: Pick::Drawing, name: std::path::PathBuf::from(safe_file_name(&name)), bytes: Ok(bytes) })
+                });
+                ctx.request_repaint();
+            }
+        });
+        let _ = window.add_event_listener_with_callback("message", on_message.as_ref().unchecked_ref());
+        on_message.forget();
+        HOST.with(|host| *host.borrow_mut() = Some((parent, origin)));
+        let message = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("type"), &JsValue::from_str("layoutcraft:ready"));
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("version"), &JsValue::from_str("1"));
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("appVersion"), &JsValue::from_str(env!("CARGO_PKG_VERSION")));
+        let _ = host_post(&message.into(), None);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = ctx;
+    }
+}
+
+/// Whether the Craft host bridge is connected (linchange's Files framed this page with
+/// `?host=parent` and the same origin).
+pub(crate) fn hosted() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        HOST.with(|host| host.borrow().is_some())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
+/// Send a message to the hosting linchange window, moving `transfer` with it. `Err` when no host
+/// is connected or the post failed.
+#[cfg(target_arch = "wasm32")]
+fn host_post(message: &wasm_bindgen::JsValue, transfer: Option<&js_sys::ArrayBuffer>) -> Result<(), String> {
+    HOST.with(|host| {
+        let Some((parent, origin)) = host.borrow().clone() else {
+            return Err("the page is not hosted by linchange".to_string());
+        };
+        let result = match transfer {
+            Some(buffer) => parent.post_message_with_transfer(message, &origin, &js_sys::Array::of1(buffer)),
+            None => parent.post_message(message, &origin),
+        };
+        result.map_err(|error| format!("{error:?}"))
+    })
+}
+
+/// The drawings the host has sent since the last call, ready for [`finished_reads`]-style
+/// handling. Always empty when the page is not hosted.
+pub(crate) fn host_open_reads() -> Vec<Read> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        HOST_OPEN.with(|open| std::mem::take(&mut *open.borrow_mut()))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Vec::new()
+    }
+}
+
+/// Tell the host whether the shown drawing has unsaved changes; an unchanged state is not sent
+/// again. Does nothing when the page is not hosted.
+pub(crate) fn host_dirty(dirty: bool) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsValue;
+        if HOST_DIRTY.with(|last| last.get()) == Some(dirty) {
+            return;
+        }
+        HOST_DIRTY.with(|last| last.set(Some(dirty)));
+        let message = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("type"), &JsValue::from_str("layoutcraft:dirty"));
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("dirty"), &JsValue::from_bool(dirty));
+        let _ = host_post(&message.into(), None);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = dirty;
+    }
+}
+
+/// Send a saved drawing to the host. `save_as` false replaces the document the host opened; true
+/// (Save as) asks the host for a new file. `Err` when the page is not hosted or the post failed.
+pub(crate) fn host_save(name: &str, bytes: &[u8], save_as: bool) -> std::io::Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsValue;
+        let buffer = js_sys::Uint8Array::from(bytes).buffer();
+        let message = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("type"), &JsValue::from_str("layoutcraft:save"));
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("name"), &JsValue::from_str(name));
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("bytes"), &buffer.clone());
+        let _ = js_sys::Reflect::set(&message, &JsValue::from_str("saveAs"), &JsValue::from_bool(save_as));
+        host_post(&message.into(), Some(&buffer)).map_err(std::io::Error::other)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (name, bytes, save_as);
+        Err(std::io::Error::other("the page is not hosted by linchange"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -204,6 +393,29 @@ mod tests {
         assert!(second >= first);
         let seconds = first.duration_since(std::time::UNIX_EPOCH).expect("after 1970").as_secs();
         assert!(seconds > 1_577_836_800, "the clock reads {seconds} s");
+    }
+
+    #[test]
+    fn the_host_bridge_only_starts_when_the_address_asks_for_it() {
+        assert!(super::wants_host("?host=parent&author=ada"));
+        assert!(super::wants_host("host=parent"));
+        assert!(!super::wants_host(""));
+        assert!(!super::wants_host("?open=a.vsdx"));
+        assert!(!super::wants_host("?hosted=parent"));
+        assert!(!super::wants_host("?xhost=parent"));
+    }
+
+    #[test]
+    fn a_host_sent_name_is_a_name_and_never_a_path() {
+        assert_eq!(super::safe_file_name("Drawing.vsdx"), "Drawing.vsdx");
+        assert_eq!(super::safe_file_name("/drive/Drawing.vsdx"), "Drawing.vsdx");
+        assert_eq!(super::safe_file_name("..\\drive\\Drawing.vsdx"), "Drawing.vsdx");
+    }
+
+    #[test]
+    fn an_empty_host_sent_name_falls_back_to_a_drawing() {
+        assert_eq!(super::safe_file_name(""), "drawing.vsdx");
+        assert_eq!(super::safe_file_name("  /  "), "drawing.vsdx");
     }
 }
 

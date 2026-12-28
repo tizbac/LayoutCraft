@@ -276,3 +276,25 @@ argument and the module still carried the builder's user name three times. With 
 no `wasm-opt`); the release workflow's `web` job installs `wasm-bindgen-cli` with `cargo install` (minutes; no cache on purpose) and has not run yet
 (the pull request's own dry run is the first time, and no tag has used it); the "wasm spike" named in AGENTS' full gate used the removed crate and no longer exists in the repository (a
 private script of the gate, if any, needs the same change); comments in the engine that say "a port of `web/x.js`" are history and were left.
+
+### The linchange Craft host bridge (linchange fork)
+
+linchange's Files embeds the browser page in an iframe with `?host=parent` (docs of that
+integration: the linchange repository, `web/src/app/files/files.component.ts`). When the address
+asks for it and the parent window is on the same origin, `host::connect_host` connects the Craft
+host bridge instead of the download-only flow:
+
+- the page announces `layoutcraft:ready`;
+- the document to open arrives as `layoutcraft:open` (name and bytes) and is queued like a file the
+  browser's chooser read, so it goes through the same open path, the same discard question and the
+  same status messages;
+- File > Save sends the drawing's `.vsdx` package back as `layoutcraft:save` with `saveAs: false`
+  (the host replaces the file it opened, with its own conflict check); Save as sends `saveAs: true`
+  (the host creates a new file);
+- `layoutcraft:dirty` tells the host when the shown drawing gains or loses unsaved changes.
+
+Exports (PDF, SVG, DXF, draw.io, …), the model JSON, CSV lists and stencils stay downloads: only
+the drawing's own package travels over the bridge, so a drive file is never replaced by an export.
+Every message is checked for its origin and source; a page framed by another origin keeps the
+standalone flow. The desktop app is not affected: the bridge lives behind the browser host layer
+(rule 10).

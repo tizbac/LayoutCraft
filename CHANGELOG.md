@@ -9,7 +9,12 @@ the GitHub releases page.
 
 ## Not released yet
 
-Nothing yet.
+- **linchange Craft host bridge** (linchange fork, not upstream): when linchange's Files embeds the
+  browser page with `?host=parent`, the document to open arrives over a `layoutcraft:open` message
+  and the drawing's own package goes back as `layoutcraft:save` (Save replaces the file the host
+  opened, Save as asks for a new one), with `layoutcraft:dirty` reporting unsaved changes. The
+  bridge only connects between windows of the same origin; on its own the page behaves as before.
+  Exports, model JSON, CSV lists and stencils stay downloads.
 
 ## 0.3.5 (25 December 2026)
 
